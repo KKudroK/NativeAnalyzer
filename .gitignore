@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+*.core
+*.lime
+manifest.json
+*_release_check/
+captures/
+results/
+*.log
+examples/native_c_probe
+examples/native_cpp_probe

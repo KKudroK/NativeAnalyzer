@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kkudrok-native-analyzer"
+version = "0.1.0"
+description = "Evidence-preserving analysis of PodDump Linux native ELF Core files"
+requires-python = ">=3.10"
+dependencies = ["capstone>=5,<6"]
+
+[tool.setuptools.packages.find]
+include = ["memory_input*", "native_backend*"]
