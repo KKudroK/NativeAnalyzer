@@ -4,6 +4,8 @@ import ipaddress
 import re
 from bisect import bisect_right
 
+from memory_input.errors import MemoryReadError
+
 from .elf_metadata import file_offset
 
 ASCII = re.compile(rb'[\x20-\x7e]{4,4096}')
@@ -56,6 +58,8 @@ class _Store:
 
     def byte_evidence(self, address, size):
         if len(self.evidence) >= self.max_evidence:
+            if 'evidence limit reached' not in self.issues:
+                self.issues.append('evidence limit reached')
             return None
         eid = 'ev_' + str(len(self.evidence))
         self.evidence[eid] = dict(kind='core_bytes', va=hex(address),
@@ -105,7 +109,7 @@ def _carve(memory, store, max_bytes=64 << 20, chunk_size=1 << 20):
             size = min(chunk_size, run.end - cursor, max_bytes - scanned)
             try:
                 raw = memory.read_va(cursor, size)
-            except (OSError, ValueError):
+            except (OSError, ValueError, MemoryReadError):
                 store.issues.append('candidate scan encountered unreadable captured range')
                 break
             combined = carry + raw
@@ -220,7 +224,7 @@ def recover_artifacts(memory, metadata, state, code):
                 break
             try:
                 target = int.from_bytes(memory.read_va(address, 8), 'little')
-            except (OSError, ValueError):
+            except (OSError, ValueError, MemoryReadError):
                 break
             target_string = string_at(target)
             if target_string is None:
@@ -230,7 +234,8 @@ def recover_artifacts(memory, metadata, state, code):
                        'near_vptr_pointer_into_candidate', status='candidate',
                        evidence_ids=([field_evidence] if field_evidence else [])
                        + target_string['evidence_ids'])
-    return dict(status='partial', artifacts=store.artifacts, relations=store.relations,
+    return dict(status='partial' if store.issues else 'complete',
+                artifacts=store.artifacts, relations=store.relations,
                 evidence=store.evidence, scanned_bytes=scanned, issues=store.issues,
                 execution_history=False,
                 limitations=['Core alone has no authoritative process FD table',

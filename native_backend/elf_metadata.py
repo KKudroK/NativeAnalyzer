@@ -6,13 +6,20 @@ and PT_GNU_EH_FRAME. Every address admitted below is checked against captured
 memory before it is used as a function or symbol anchor.
 """
 
+import re
 import struct
+
+from memory_input.errors import MemoryReadError
 
 PT_DYNAMIC = 2
 PT_NOTE = 4
 PT_GNU_EH_FRAME = 0x6474E550
+PT_GNU_RELRO = 0x6474E552
 DT_NULL, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT = 0, 4, 5, 6, 10, 11
 DT_PLTRELSZ, DT_JMPREL, DT_GNU_HASH = 2, 23, 0x6FFFFEF5
+DT_RELA, DT_RELASZ, DT_RELAENT, DT_PLTREL = 7, 8, 9, 20
+R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT = 6, 7
+RUST_LEGACY_HASH = re.compile(r'17h[0-9a-f]{16}E$')
 
 
 def _read(memory, address, size):
@@ -20,7 +27,7 @@ def _read(memory, address, size):
         return None
     try:
         return memory.read_va(address, size)
-    except (OSError, ValueError):
+    except (OSError, ValueError, MemoryReadError):
         return None
 
 
@@ -184,28 +191,47 @@ def _symbols(memory, image, tags, ceiling=50000):
 
 
 def _imports(memory, image, tags, symbols):
-    if DT_JMPREL not in tags or DT_PLTRELSZ not in tags:
-        return []
-    size = min(tags[DT_PLTRELSZ], 24 * 50000)
-    if size % 24:
-        return []  # Native x86-64 RELA is 24 bytes; do not guess REL format.
     rows = []
-    base = _dynptr(memory, image, tags[DT_JMPREL])
-    if base is None:
-        return []
-    for i in range(size // 24):
-        raw = _read(memory, base + i * 24, 24)
-        if raw is None:
-            break
-        offset, info, addend = struct.unpack('<QQq', raw)
-        symbol = symbols.get(info >> 32)
-        if symbol is None:
+    seen = set()
+    # x86-64 may import functions through either JUMP_SLOT (.rela.plt) or
+    # GLOB_DAT (.rela.dyn, notably with -fno-plt). GLOB_DAT also imports data.
+    tables = ((DT_JMPREL, DT_PLTRELSZ, R_X86_64_JUMP_SLOT, 'jmprel'),
+              (DT_RELA, DT_RELASZ, R_X86_64_GLOB_DAT, 'rela'))
+    for pointer_tag, size_tag, expected_type, source in tables:
+        if pointer_tag not in tags or size_tag not in tags:
             continue
-        got = _resident(image, offset)
-        current = _read(memory, got, 8)
-        rows.append(dict(name=symbol['name'], got=got,
-                         resolved=struct.unpack('<Q', current)[0] if current else None,
-                         relocation_va=base + i * 24))
+        if source == 'rela' and tags.get(DT_RELAENT, 24) != 24:
+            continue
+        if source == 'jmprel' and tags.get(DT_PLTREL, DT_RELA) != DT_RELA:
+            continue
+        size = tags[size_tag]
+        if size % 24 or size > 24 * 50000:
+            continue  # Reject malformed or unbounded relocation tables.
+        base = _dynptr(memory, image, tags[pointer_tag])
+        if base is None:
+            continue
+        for i in range(size // 24):
+            raw = _read(memory, base + i * 24, 24)
+            if raw is None:
+                break
+            offset, info, _ = struct.unpack('<QQq', raw)
+            if (info & 0xffffffff) != expected_type:
+                continue
+            symbol = symbols.get(info >> 32)
+            if symbol is None or symbol['defined']:
+                continue
+            got = _resident(image, offset)
+            if (got, symbol['name']) in seen:
+                continue
+            seen.add((got, symbol['name']))
+            current = _read(memory, got, 8)
+            symbol_kind = ('function' if symbol['kind'] in (2, 10) else
+                           'data' if symbol['kind'] == 1 else 'unknown')
+            rows.append(dict(name=symbol['name'], got=got,
+                             symbol_kind=symbol_kind, relocation_source=source,
+                             relocation_type=expected_type,
+                             resolved=struct.unpack('<Q', current)[0] if current else None,
+                             relocation_va=base + i * 24))
     return rows
 
 
@@ -265,6 +291,9 @@ def recover_metadata(memory, images):
                       is_main=image.image_id == images.main_image_id,
                       dynamic_symbols=len(symbols), fde_entries=len(fdes),
                       imports=[dict(name=x['name'], got=hex(x['got']),
+                                    symbol_kind=x['symbol_kind'],
+                                    relocation_source=x['relocation_source'],
+                                    relocation_type=x['relocation_type'],
                                     resolved=hex(x['resolved']) if x['resolved'] else None)
                                for x in imports], issues=issues)
         modules.append(module)
@@ -284,12 +313,21 @@ def recover_metadata(memory, images):
     main = next((m for m in modules if m['is_main']), None)
     app_symbols = main['_symbols'] if main else []
     cpp_defined = [s['name'] for s in app_symbols if s['defined']
-                   and s['name'].startswith(('_ZTV', '_ZTI', '_ZTS', '_ZN'))]
+                   and s['name'].startswith(('_ZTV', '_ZTI', '_ZTS', '_ZN'))
+                   and not RUST_LEGACY_HASH.search(s['name'])]
+    rust_overlap = [s['name'] for s in app_symbols
+                    if s['name'].startswith('_ZN') and RUST_LEGACY_HASH.search(s['name'])]
     cpp_imported = [s['name'] for s in app_symbols if not s['defined']
-                    and s['name'].startswith(('_ZTV', '_ZTI', '_ZTS', '_ZN'))]
+                    and s['name'].startswith(('_ZTV', '_ZTI', '_ZTS', '_ZN'))
+                    and not RUST_LEGACY_HASH.search(s['name'])]
+    cpp_runtime = [s['name'] for s in app_symbols if not s['defined']
+                   and (s['name'].startswith(('_Znwm', '_Znam', '_Zdl', '_Zda'))
+                        or s['name'] in ('__cxa_throw', '__gxx_personality_v0',
+                                        '__cxa_guard_acquire'))]
     if main is None:
         problems.append('main executable could not be uniquely identified from captured ELF')
     language = ('cpp_app_symbol_evidence' if cpp_defined else
+                'cpp_runtime_import_evidence' if cpp_runtime else
                 'cpp_dependency_only' if cpp_imported else
                 'native_elf_language_unknown')
     for module in modules:
@@ -308,7 +346,9 @@ def recover_metadata(memory, images):
     return dict(status='partial' if problems else 'complete', backend='native-linux-amd64',
                 language_hint=language,
                 language_evidence=dict(app_defined=cpp_defined[:32],
-                                       imported_only=cpp_imported[:32]),
+                                       runtime_imports=cpp_runtime[:32],
+                                       imported_only=cpp_imported[:32],
+                                       rust_legacy_overlap=rust_overlap[:32]),
                 main_image=images.main_image_id, modules=modules, functions=functions,
                 issues=problems, semantics=dict(function_bounds='symbol size or next anchor is only an upper bound',
                                               c_or_cpp='not decided from absence of Go BuildInfo'))

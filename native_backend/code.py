@@ -6,6 +6,7 @@ extent. All other extents are bounded windows, never asserted function ends.
 """
 
 from .elf_metadata import executable, file_offset
+from memory_input.errors import MemoryReadError
 
 
 def _capstone():
@@ -29,7 +30,10 @@ def _module_imports(metadata):
     imports = {}
     for module in metadata['modules']:
         for item in module['imports']:
-            imports[int(item['got'], 16)] = item['name']
+            # GLOB_DAT also relocates objects such as stdout. Never present an
+            # imported data pointer as the destination of a code CALL.
+            if item.get('symbol_kind') != 'data':
+                imports[int(item['got'], 16)] = item['name']
     return imports
 
 
@@ -39,7 +43,7 @@ def _plt_name(memory, target, imports, engine, constants):
         return None
     try:
         raw = memory.read_va(target, 16)
-    except (OSError, ValueError):
+    except (OSError, ValueError, MemoryReadError):
         return None
     _, memop, rip, _, _, _ = constants
     instructions = list(engine.disasm(raw, target, count=3))
@@ -47,7 +51,7 @@ def _plt_name(memory, target, imports, engine, constants):
     for insn in instructions:
         if insn.mnemonic == 'endbr64':
             continue
-        if insn.mnemonic != 'jmp':
+        if not insn.mnemonic.endswith('jmp'):
             break
         for operand in insn.operands:
             if operand.type == memop and operand.mem.base == rip:
@@ -76,7 +80,7 @@ def _coverage(memory, start, end):
             end = min(end, run.end)
             try:
                 return memory.read_va(start, end - start), 'captured'
-            except (OSError, ValueError):
+            except (OSError, ValueError, MemoryReadError):
                 return b'', 'read_error'
     return b'', 'not_captured'
 
@@ -141,13 +145,24 @@ def recover_code(memory, metadata, state, max_functions=1200, max_bytes=24 << 20
         if upper <= start:
             break
         raw, coverage = _coverage(memory, start, upper)
+        if coverage != 'captured' and f'code {coverage}' not in issues:
+            issues.append(f'code {coverage}')
+        mapping = memory.find_mapping(start)
+        # Reaching the end of an executable mapping is a natural bound, not a
+        # failed Core read. A captured range ending *inside* that mapping is
+        # incomplete input and must make the run partial.
+        if (coverage == 'captured' and len(raw) < upper - start
+                and mapping is not None and start + len(raw) < mapping.end
+                and 'code range incomplete' not in issues):
+            issues.append('code range incomplete')
         total += len(raw)
         decoded = []
         for insn in engine.disasm(raw, start):
             direct, got = _destination(insn, constants)
             control = ('call' if insn.group(call_group) else
                        'return' if insn.group(ret_group) else
-                       'conditional_jump' if insn.group(jump_group) and insn.mnemonic != 'jmp' else
+                       'conditional_jump' if insn.group(jump_group)
+                       and not insn.mnemonic.endswith('jmp') else
                        'jump' if insn.group(jump_group) else 'other')
             target_name = by_address.get(direct, {}).get('name') if direct is not None else None
             if control == 'call' and not target_name and direct is not None:
@@ -190,7 +205,7 @@ def recover_code(memory, metadata, state, max_functions=1200, max_bytes=24 << 20
             break
     if len(anchors) > max_functions:
         issues.append('function count budget reached')
-    return dict(status='partial', indexed_functions=len(anchors),
+    return dict(status='partial' if issues else 'complete', indexed_functions=len(anchors),
                 restored_functions=sum(bool(f['instructions']) for f in functions),
                 functions=functions, calls=calls, issues=issues,
                 limitations=['machine fallback is not recovered C/C++ source',

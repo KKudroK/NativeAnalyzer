@@ -31,8 +31,12 @@ def main(argv=None):
         result = analyze_native(args.core, args.manifest, args.out,
                                 max_functions=args.max_functions,
                                 hash_core=args.hash_core, progress=progress)
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(json.dumps(dict(status='failed', error=str(exc)), ensure_ascii=False), file=sys.stderr)
+    except Exception as exc:
+        # The CLI boundary must remain machine-readable even for malformed
+        # Core fields or an unexpected parser error. Preserve the exception
+        # class so callers can distinguish input failures from code defects.
+        print(json.dumps(dict(status='failed', error_type=type(exc).__name__,
+                              error=str(exc)), ensure_ascii=False), file=sys.stderr)
         return 1
     result['elapsed_ms'] = round((time.monotonic() - started) * 1000, 2)
     if args.format == 'json':
