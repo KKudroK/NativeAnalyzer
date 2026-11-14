@@ -71,6 +71,11 @@ class NativeRegression(unittest.TestCase):
         result = recover_code(mem, metadata, dict(threads=[]))
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(result['calls'][0]['target_name'], 'socket')
+        view = result['functions'][0]['source_view']
+        self.assertEqual(view['mode'], 'c_like_ir_structured')
+        self.assertGreater(view['ir_instructions'], 0)
+        self.assertGreater(view['ssa_values'], 0)
+        self.assertEqual(view['calls'][0]['target'], 'socket')
 
     def test_cet_bnd_jmp_plt_import(self):
         # endbr64; bnd jmp qword ptr [rip+0xff5] -> GOT at 0x402000
@@ -79,6 +84,24 @@ class NativeRegression(unittest.TestCase):
         engine, constants = _capstone()
         self.assertEqual(_plt_name(mem, 0x401000, {0x402000: 'socket'},
                                    engine, constants), 'socket')
+
+    def test_sysv_return_flows_into_a_rendered_branch(self):
+        # mov edi,2; mov esi,1; xor edx,edx; call [socket@GOT];
+        # test eax,eax; js failure; ret; failure: ret.
+        code = bytes.fromhex('bf02000000be0100000031d2ff15ee0f000085c07801c3c3')
+        mem = Memory([(0x401000, code), (0x402000, b'\0' * 8)],
+                     [mapping(0x401000, 0x401000 + len(code), 5),
+                      mapping(0x402000, 0x402008, 6)])
+        metadata = dict(main_image='app', modules=[dict(imports=[
+            dict(got='0x402000', name='socket', symbol_kind='function')])],
+            functions=[dict(address='0x401000', name='probe',
+                            size=len(code), module='app', sources=['dynsym'])])
+        result = recover_code(mem, metadata, dict(threads=[]))
+        view = result['functions'][0]['source_view']
+        self.assertIn('socket(AF_INET, SOCK_STREAM, 0)', view['text'])
+        self.assertIn('ret_40100c', view['text'])
+        self.assertIn('if ', view['text'])
+        self.assertNotIn('machine condition', view['text'])
 
     def test_stripped_cpp_rtti_finds_vptr_without_app_dynsym(self):
         main = bytearray(0x400)

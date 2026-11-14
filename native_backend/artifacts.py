@@ -150,6 +150,7 @@ def recover_artifacts(memory, metadata, state, code):
     # calls are retained by call-site address.
     main_calls = {item['entry'] for item in code['functions']
                   if item['module'] == metadata['main_image']}
+    api_by_call = {}
     for call in code['calls']:
         if call['caller'] not in main_calls:
             continue
@@ -162,8 +163,31 @@ def recover_artifacts(memory, metadata, state, code):
             evidence=call['evidence'],
             code_reference=dict(function=call['caller'], call_pc=call['pc']))
         if artifact:
+            api_by_call[call['pc']] = artifact
             store.link('fn_' + call['caller'][2:], artifact['id'], 'static_call',
                        evidence_ids=artifact['evidence_ids'])
+    # A static, ABI-derived argument address may point to bytes in this Core.
+    # Keep those captured bytes separate from the claim that the call executed.
+    for function in code['functions']:
+        view = function.get('source_view') or {}
+        for call in view.get('calls', []):
+            parent = api_by_call.get(call['pc'])
+            if parent is None:
+                continue
+            for index, argument in enumerate(call['arguments']):
+                observed = argument.get('snapshot_string')
+                if observed is None or argument['role'] not in ('path', 'command', 'src'):
+                    continue
+                child = store.add('api_argument_snapshot',
+                    dict(api=call['target'], role=argument['role'],
+                         index=index, text=observed['text'], call_pc=call['pc']),
+                    address=int(observed['va'], 16), size=len(observed['text']),
+                    status='candidate',
+                    reason='Core string at ABI-derived argument address; call execution unproven')
+                if child:
+                    store.link(parent['id'], child['id'], 'argument_snapshot_candidate',
+                               status='candidate',
+                               evidence_ids=parent['evidence_ids'] + child['evidence_ids'])
     vptr_artifacts = {}
     for item in state['cpp_vptr_candidates']:
         artifact = store.add('cpp_vptr_candidate',
@@ -173,6 +197,79 @@ def recover_artifacts(memory, metadata, state, code):
                   reason=item['reason'])
         if artifact:
             vptr_artifacts[int(item['slot_va'], 16)] = artifact
+    # A method's static field access and a captured object's bytes are distinct
+    # observations. The relation between them stays a candidate: no trace
+    # establishes that this particular object was the method's receiver.
+    field_bytes = {}
+    pointed_bytes = {}
+    vptr_field_links = set()
+    field_pointer_links = set()
+    for function in code['functions']:
+        view = function.get('source_view') or {}
+        instructions = {row['pc']: row for row in function['instructions']}
+        for access in view.get('cpp_field_accesses', []):
+            insn = instructions.get(access['pc'])
+            if insn is None:
+                continue
+            instruction_evidence = dict(kind='core_bytes', va=access['pc'],
+                core_offset=insn['core_offset'], size=insn['size'])
+            use = store.add('cpp_field_access_candidate',
+                dict(function=function['entry'], pc=access['pc'],
+                     class_candidates=access['class_candidates'],
+                     field_label=access['field_label'],
+                     byte_offset=access['byte_offset'],
+                     operation=access['operation']),
+                evidence=instruction_evidence,
+                reason='static access relative to candidate this pointer; execution unproven')
+            if use is None:
+                continue
+            for instance in access['instances']:
+                address = int(instance['field_va'], 16)
+                size = instance['observed_bytes']
+                key = (address, size)
+                observed = field_bytes.get(key)
+                if observed is None:
+                    observed = store.add('cpp_field_bytes',
+                        dict(raw_hex=instance['raw_hex'],
+                             class_candidate=instance['class_candidate'],
+                             field_label=access['field_label'],
+                             byte_status='observed',
+                             interpretation_status='candidate'),
+                        address=address, size=size, status='candidate',
+                        reason='bytes observed in Core; class and field meaning are candidates')
+                    if observed is not None:
+                        field_bytes[key] = observed
+                if observed is None:
+                    continue
+                store.link(use['id'], observed['id'], 'possible_instance_field',
+                    evidence_ids=use['evidence_ids'] + observed['evidence_ids'])
+                vptr = vptr_artifacts.get(int(instance['subobject_vptr_slot'], 16))
+                pair = (vptr['id'], observed['id']) if vptr is not None else None
+                if pair is not None and pair not in vptr_field_links:
+                    store.link(vptr['id'], observed['id'], 'subobject_offset_bytes',
+                        evidence_ids=vptr['evidence_ids'] + observed['evidence_ids'])
+                    vptr_field_links.add(pair)
+                pointed = instance.get('pointer_target')
+                if pointed is not None:
+                    pointer_key = (pointed['pointer_va'], pointed['text'])
+                    value = pointed_bytes.get(pointer_key)
+                    if value is None:
+                        value = store.add('cpp_field_pointer_string_candidate',
+                            dict(text=pointed['text'],
+                                 interpretation_status=pointed['interpretation_status']),
+                            address=int(pointed['pointer_va'], 16),
+                            size=len(pointed['text']),
+                            reason='captured pointer target is printable; field type unproven')
+                        if value is not None:
+                            pointed_bytes[pointer_key] = value
+                    if value is not None:
+                        pointer_pair = (observed['id'], value['id'])
+                        if pointer_pair not in field_pointer_links:
+                            store.link(observed['id'], value['id'],
+                                'points_to_printable_bytes',
+                                evidence_ids=observed['evidence_ids']
+                                             + value['evidence_ids'])
+                            field_pointer_links.add(pointer_pair)
     for mapping in memory.mappings:
         if mapping.is_shared:
             store.add('shared_mapping', dict(start=hex(mapping.start),

@@ -6,6 +6,7 @@ extent. All other extents are bounded windows, never asserted function ends.
 """
 
 from .elf_metadata import executable, file_offset
+from .source_view import recover_source_view
 from memory_input.errors import MemoryReadError
 
 
@@ -205,9 +206,28 @@ def recover_code(memory, metadata, state, max_functions=1200, max_bytes=24 << 20
             break
     if len(anchors) > max_functions:
         issues.append('function count budget reached')
+    semantic_count = 0
+    for function in functions:
+        if function['module'] != main or not function['instructions']:
+            continue
+        if semantic_count >= 128:
+            issues.append('native semantic presentation budget reached')
+            break
+        semantic_count += 1
+        try:
+            view = recover_source_view(memory, metadata, function, calls, state)
+        except Exception as exc:
+            view = dict(status='unavailable', mode='c_like_ir',
+                        reason=f'{type(exc).__name__}: {exc}', original_source=False)
+            if 'native semantic view unavailable' not in issues:
+                issues.append('native semantic view unavailable')
+        function['source_view'] = view
+        if view['status'] != 'unavailable':
+            function['pseudocode'] = dict(mode=view['mode'], text=view['text'],
+                                          original_source=False, source_variables=False)
     return dict(status='partial' if issues else 'complete', indexed_functions=len(anchors),
                 restored_functions=sum(bool(f['instructions']) for f in functions),
-                functions=functions, calls=calls, issues=issues,
+                semantic_functions=semantic_count, functions=functions, calls=calls, issues=issues,
                 limitations=['machine fallback is not recovered C/C++ source',
                              'indirect calls require live target or extra analysis',
                              'functions without symbol sizes have uncertain end boundaries'])

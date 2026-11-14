@@ -17,10 +17,16 @@ python -m native_backend --core "C:\path\to\target.core" --manifest "C:\path\to\
 | `memory-input.json` | PodDump 수집 범위, 프로세스 신원, Core·manifest 검증 |
 | `metadata.json` | ELF 모듈, Build ID, 동적 심볼, FDE 함수 시작점, 수입 함수 |
 | `runtime-state.json` | OS 스레드, 레지스터, 포인터 후보, C++ vptr·RTTI 후보 |
-| `code-reconstruction.json` | 실제 코드 바이트의 역어셈블, 기본 블록, 분기와 정적 호출 |
-| `artifacts.json` | URL 등 바이트 후보, 앱 코드의 API 참조, 위치가 기록된 관계 |
+| `code-reconstruction.json` | 실제 코드 바이트, CFG와 정적 호출. 앱 함수에는 IR·SSA의 조건식·대입문·호출 반환값을 정리한 `source_view` 포함 |
+| `artifacts.json` | URL 등 바이트 후보, API 인자 스냅샷, C++ 필드 접근·객체 바이트 후보와 근거 관계 |
 
-처리 흐름: `Core + manifest → 메모리·ELF 검증 → 함수·수입 함수 색인 → 스레드·전역·vptr 후보 → 기계어·CFG → 아티팩트와 근거 관계`.
+처리 흐름: `Core + manifest → 메모리·ELF 검증 → 함수·수입 함수 색인 → 스레드·전역·vptr 후보 → 기계어·CFG → 명령 IR·SSA → System V 인자·반환값 후보 → 조건·대입·분기 구성 → C/C++ 코드 보기 → 스냅샷 아티팩트와 근거 관계`.
+
+앱 함수의 `source_view`는 통합 분석기의 x86-64 명령 IR·SSA 데이터 흐름 모듈을 별도 저장소 안에 맞춰 가져온 것입니다(`native_backend/semantic/`). 호출 이후에는 Linux System V의 보존 레지스터 규칙을 사용하고, Go 런타임 타입·Go 문법 단계는 사용하지 않습니다. `native_backend/pseudocode/`는 SSA 메모리 쓰기, 조건 분기, 호출 뒤 반환값 후보를 C/C++ 형태의 **분석용 코드 보기**로 바꿉니다. CFG를 안전하게 묶을 수 없으면 주소가 있는 분기 형태를 남깁니다. 모든 줄에는 원본 PC·Core 오프셋이 연결됩니다.
+
+`native_backend/cpp_fields.py`는 검증된 RTTI/vptr 후보를 메서드의 `this+오프셋` 접근 및 Core 바이트와 연결합니다. 출력의 `this_candidate`, `field_0x8`은 생성된 후보 이름이며 일반 C++ 필드명이나 객체 사용 이력을 확정하지 않습니다. `source_view`의 인자 문자열과 객체 값은 정적 데이터 흐름과 덤프 순간 관측을 분리해 기록하며, 호출 실행의 증명이 아닙니다. 원본 C/C++ 소스, 정확한 변수명이나 함수 시그니처를 복원했다는 의미도 아닙니다.
+
+최상위 `status: complete`는 선택된 함수와 수집 범위의 분석 절차가 예산·읽기 오류 없이 끝났다는 뜻입니다. 함수별 `source_view.status: partial`은 지원하지 않는 기계어, 호출 효과 또는 CFG 구간이 남았다는 뜻이며, 해당 구간은 근거가 없는 소스 문장으로 채우지 않습니다. 이 경로에 AI·LLM 호출은 없습니다.
 
 ## 범위와 해석
 

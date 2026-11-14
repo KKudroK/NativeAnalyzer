@@ -83,9 +83,19 @@ def analyze_native(core, manifest, output, *, max_functions=1200,
                            counts=dict(modules=len(metadata['modules']),
                                        indexed_functions=len(metadata['functions']),
                                        restored_functions=code['restored_functions'],
+                                       semantic_functions=code['semantic_functions'],
                                        threads=len(state['threads']),
                                        cpp_vptr_candidates=len(state['cpp_vptr_candidates']),
                                        artifacts=len(artifacts['artifacts']),
+                                       api_argument_snapshots=sum(
+                                           item['kind'] == 'api_argument_snapshot'
+                                           for item in artifacts['artifacts']),
+                                       cpp_field_accesses=sum(
+                                           len((item.get('source_view') or {}).get('cpp_field_accesses', []))
+                                           for item in code['functions']),
+                                       cpp_field_byte_artifacts=sum(
+                                           item['kind'] == 'cpp_field_bytes'
+                                           for item in artifacts['artifacts']),
                                        relations=len(artifacts['relations'])),
                            layers={name.replace('.json', '').replace('-', '_'):
                                    dict(status=report.get('status', 'complete'), output=str(output / name))
